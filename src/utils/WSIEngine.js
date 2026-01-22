@@ -39,7 +39,7 @@ class WSIEngine {
 
         // 2. Template Matching để tìm chuyển động
         // Lấy một vùng ở giữa ảnh cũ làm mẫu (template)
-        const patchSize = 200;
+        const patchSize = 300; // Tăng kích thước patch để bắt được nhiều chi tiết hơn
         const centerX = Math.floor(gray.cols / 2);
         const centerY = Math.floor(gray.rows / 2);
 
@@ -52,12 +52,29 @@ class WSIEngine {
         // Tìm template trong ảnh mới
         cv.matchTemplate(gray, template, result, cv.TM_CCOEFF_NORMED, mask);
         let minMax = cv.minMaxLoc(result, mask);
+        // 3. Tính toán dx, dy (Integer chính xác)
         let maxLoc = minMax.maxLoc;
+        let maxVal = minMax.maxVal;
 
-        // 3. Tính toán dx, dy
-        // Vị trí khớp nhất trừ đi vị trí gốc của template
-        let dx = maxLoc.x - (centerX - patchSize / 2);
-        let dy = maxLoc.y - (centerY - patchSize / 2);
+        // Khởi tạo dx, dy
+        let dx = 0;
+        let dy = 0;
+
+        // Không dùng Sub-pixel để đảm bảo hiệu năng cao nhất trên Web
+        if (maxVal > 0.85) {
+            dx = maxLoc.x - (centerX - patchSize / 2);
+            dy = maxLoc.y - (centerY - patchSize / 2);
+
+            // Lọc bỏ nhiễu nhỏ (jitter) < 2 pixel
+            if (Math.abs(dx) < 2) dx = 0;
+            if (Math.abs(dy) < 2) dy = 0;
+
+            // Giới hạn chuyển động tối đa mỗi frame
+            if (Math.abs(dx) > 100 || Math.abs(dy) > 100) {
+                dx = 0;
+                dy = 0;
+            }
+        }
 
         // Cập nhật khung hình trước đó
         this.prevFrame.delete();
@@ -69,12 +86,7 @@ class WSIEngine {
         result.delete();
         mask.delete();
 
-        // Để tránh nhiễu và sai lệch lớn, ta giới hạn dx, dy
-        if (Math.abs(dx) > 100 || Math.abs(dy) > 100) {
-            return { dx: 0, dy: 0 };
-        }
-
-        return { dx: -dx, dy: -dy }; // Đảo dấu để phản ánh chuyển động của vật thể thực tế
+        return { dx: -dx, dy: -dy, confidence: maxVal };
     }
 
     reset() {

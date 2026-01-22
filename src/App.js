@@ -15,7 +15,12 @@ function App() {
 
   // WSI Refs
   const wsiCanvasRef = useRef(null);
+  const canvasWrapperRef = useRef(null);
   const globalPosRef = useRef({ x: 0, y: 0 }); // Vị trí hiện tại trên WSI canvas
+  const lastDrawnPosRef = useRef({ x: 0, y: 0 }); // Vị trí cuối cùng đã vẽ
+  const boundsRef = useRef({ minX: 0, maxX: 0, minY: 0, maxY: 0 }); // Track bounds
+  const lastExpansionRef = useRef(0); // Frame count kể từ lần mở rộng trước
+  const [confidence, setConfidence] = useState(0);
   const requestRef = useRef();
 
   useEffect(() => {
@@ -104,27 +109,133 @@ function App() {
     if (!isScanning || !videoRef.current || !wsiCanvasRef.current) return;
 
     // 1. Tính toán độ dời
-    const { dx, dy } = WSIEngine.calculateDisplacement(videoRef.current);
+    const result = WSIEngine.calculateDisplacement(videoRef.current);
+    const { dx, dy, confidence: currentConfidence } = result;
+    setConfidence(currentConfidence);
 
     // 2. Cập nhật vị trí toàn cục
     globalPosRef.current.x += dx;
     globalPosRef.current.y += dy;
 
-    // 3. Vẽ khung hình lên WSI Canvas
-    const ctx = wsiCanvasRef.current.getContext('2d');
     const vw = videoRef.current.videoWidth;
     const vh = videoRef.current.videoHeight;
-    const cw = wsiCanvasRef.current.width;
-    const ch = wsiCanvasRef.current.height;
+    const canvas = wsiCanvasRef.current;
+    const ctx = canvas.getContext('2d');
 
-    // Vẽ video frame vào trung tâm canvas + offset
-    ctx.drawImage(
-      videoRef.current,
-      cw / 2 + globalPosRef.current.x - vw / 2,
-      ch / 2 + globalPosRef.current.y - vh / 2,
-      vw,
-      vh
+    // 3. Cập nhật bounds
+    const currentLeft = globalPosRef.current.x - vw / 2;
+    const currentRight = globalPosRef.current.x + vw / 2;
+    const currentTop = globalPosRef.current.y - vh / 2;
+    const currentBottom = globalPosRef.current.y + vh / 2;
+
+    boundsRef.current.minX = Math.min(boundsRef.current.minX, currentLeft);
+    boundsRef.current.maxX = Math.max(boundsRef.current.maxX, currentRight);
+    boundsRef.current.minY = Math.min(boundsRef.current.minY, currentTop);
+    boundsRef.current.maxY = Math.max(boundsRef.current.maxY, currentBottom);
+
+    // 4. Kiểm tra và mở rộng canvas nếu cần (kiểm tra vị trí frame hiện tại)
+    const margin = 300; // Mở rộng khi còn cách biên 300px
+    const drawX = canvas.width / 2 + globalPosRef.current.x;
+    const drawY = canvas.height / 2 + globalPosRef.current.y;
+
+    const needsExpansion =
+      drawX - vw / 2 < margin ||
+      drawX + vw / 2 > canvas.width - margin ||
+      drawY - vh / 2 < margin ||
+      drawY + vh / 2 > canvas.height - margin;
+
+    // Tăng frame counter
+    lastExpansionRef.current++;
+
+    // Chỉ kiểm tra mở rộng khi có chuyển động thực sự
+    const hasMovement = Math.abs(dx) > 0.1 || Math.abs(dy) > 0.1;
+
+    // Chỉ mở rộng nếu: có chuyển động, cần mở rộng, và đã qua cooldown
+    if (hasMovement && needsExpansion && lastExpansionRef.current > 30) {
+      // Lưu nội dung hiện tại
+      const tempCanvas = document.createElement('canvas');
+      tempCanvas.width = canvas.width;
+      tempCanvas.height = canvas.height;
+      const tempCtx = tempCanvas.getContext('2d');
+      tempCtx.drawImage(canvas, 0, 0);
+
+      const oldWidth = canvas.width;
+      const oldHeight = canvas.height;
+
+      // Mở rộng canvas (thêm 1000px mỗi lần để tránh mở rộng quá thường xuyên)
+      const expansionSize = 1000;
+      const newWidth = canvas.width + expansionSize;
+      const newHeight = canvas.height + expansionSize;
+      canvas.width = newWidth;
+      canvas.height = newHeight;
+
+      // Vẽ lại nội dung cũ vào chính trung tâm mới (offset exactly half of expansion)
+      ctx.fillStyle = '#1e1e1e';
+      ctx.fillRect(0, 0, newWidth, newHeight);
+      ctx.drawImage(tempCanvas, expansionSize / 2, expansionSize / 2);
+
+      // Điều chỉnh thanh cuộn để giữ nguyên góc nhìn
+      if (canvasWrapperRef.current) {
+        canvasWrapperRef.current.scrollLeft += expansionSize / 2;
+        canvasWrapperRef.current.scrollTop += expansionSize / 2;
+      }
+
+      // Reset frame counter sau khi mở rộng
+      lastExpansionRef.current = 0;
+    }
+
+    // 5. Vẽ frame mới nếu có chuyển động đủ lớn hoặc là frame đầu tiên
+    const distSinceLastDraw = Math.sqrt(
+      Math.pow(globalPosRef.current.x - lastDrawnPosRef.current.x, 2) +
+      Math.pow(globalPosRef.current.y - lastDrawnPosRef.current.y, 2)
     );
+
+    // Giảm ngưỡng xuống 15px: Vừa đủ mượt, vừa tránh trùng ảnh (ghosting)
+    const shouldDraw = distSinceLastDraw > 15 || (!WSIEngine.isInitialized && isScanning);
+
+    if (shouldDraw) {
+      // Logic vẽ đơn giản hóa: Luôn tính từ trung tâm hiện tại của canvas
+      // Vì chúng ta mở rộng đối xứng, trung tâm vật lý vẫn khớp với vị trí tương đối
+      const finalDrawX = canvas.width / 2 + globalPosRef.current.x - vw / 2;
+      const finalDrawY = canvas.height / 2 + globalPosRef.current.y - vh / 2;
+
+      ctx.drawImage(
+        videoRef.current,
+        finalDrawX,
+        finalDrawY,
+        vw,
+        vh
+      );
+
+
+      // Cập nhật vị trí vừa vẽ
+      lastDrawnPosRef.current = { ...globalPosRef.current };
+
+      // Auto-focus: Tự động cuộn để giữ vùng đang quét ở giữa tầm nhìn
+      if (canvasWrapperRef.current) {
+        const wrapper = canvasWrapperRef.current;
+        const scrollMargin = 150; // Khoảng cách an toàn với biên
+        const currentX = canvas.width / 2 + globalPosRef.current.x;
+        const currentY = canvas.height / 2 + globalPosRef.current.y;
+
+        const viewX = wrapper.scrollLeft;
+        const viewY = wrapper.scrollTop;
+        const viewW = wrapper.clientWidth;
+        const viewH = wrapper.clientHeight;
+
+        if (currentX < viewX + scrollMargin) {
+          wrapper.scrollLeft = currentX - scrollMargin;
+        } else if (currentX > viewX + viewW - scrollMargin) {
+          wrapper.scrollLeft = currentX - viewW + scrollMargin;
+        }
+
+        if (currentY < viewY + scrollMargin) {
+          wrapper.scrollTop = currentY - scrollMargin;
+        } else if (currentY > viewY + viewH - scrollMargin) {
+          wrapper.scrollTop = currentY - viewH + scrollMargin;
+        }
+      }
+    }
 
     requestRef.current = requestAnimationFrame(processFrame);
   }, [isScanning]);
@@ -138,7 +249,21 @@ function App() {
 
       WSIEngine.reset();
       globalPosRef.current = { x: 0, y: 0 };
+      lastDrawnPosRef.current = { x: 0, y: 0 };
+      boundsRef.current = { minX: 0, maxX: 0, minY: 0, maxY: 0 };
+      lastExpansionRef.current = 0;
+      setConfidence(0);
       requestRef.current = requestAnimationFrame(processFrame);
+
+      // Cuộn vào giữa canvas khi bắt đầu
+      setTimeout(() => {
+        if (canvasWrapperRef.current && wsiCanvasRef.current) {
+          const wrapper = canvasWrapperRef.current;
+          const canvas = wsiCanvasRef.current;
+          wrapper.scrollLeft = (canvas.width - wrapper.clientWidth) / 2;
+          wrapper.scrollTop = (canvas.height - wrapper.clientHeight) / 2;
+        }
+      }, 100);
     } else {
       cancelAnimationFrame(requestRef.current);
     }
@@ -249,41 +374,37 @@ function App() {
               </svg>
               {isScanning ? 'Stop Scanning' : 'Start WSI Scan'}
             </button>
-
-            <button
-              className="primary-btn save-wsi-btn"
-              onClick={downloadWSI}
-              disabled={isScanning}
-              style={{
-                background: 'linear-gradient(135deg, #00c6ff 0%, #0072ff 100%)',
-                marginTop: '10px'
-              }}
-            >
-              <svg viewBox="0 0 24 24" width="20" height="20" stroke="currentColor" strokeWidth="2" fill="none" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path>
-                <polyline points="17 21 17 13 7 13 7 21"></polyline>
-                <polyline points="7 3 7 8 15 8"></polyline>
-              </svg>
-              Save WSI Image
-            </button>
           </section>
 
           <section className="wsi-preview-section">
             <h3>WSI Preview</h3>
-            <div className="canvas-wrapper">
+            <div className="canvas-wrapper" ref={canvasWrapperRef}>
               <canvas
                 ref={wsiCanvasRef}
                 width={2000}
                 height={2000}
-                style={{
-                  width: '100%',
-                  height: 'auto',
-                  background: '#000',
-                  borderRadius: '8px'
-                }}
               />
             </div>
-            {isScanning && <p className="scanning-pulse">Scanning in progress...</p>}
+            {isScanning && (
+              <div className="scanning-status">
+                <p className="scanning-pulse">Scanning in progress...</p>
+                <div className="confidence-meter">
+                  <span>Confidence: {(confidence * 100).toFixed(0)}%</span>
+                  <div className="meter-bar">
+                    <div
+                      className="meter-fill"
+                      style={{
+                        width: `${confidence * 100}%`,
+                        backgroundColor: confidence > 0.8 ? '#00ff00' : confidence > 0.5 ? '#ffff00' : '#ff0000'
+                      }}
+                    ></div>
+                  </div>
+                </div>
+              </div>
+            )}
+            {!isScanning && wsiCanvasRef.current && (
+              <button className="secondary-btn" onClick={downloadWSI}>Download WSI</button>
+            )}
           </section>
 
           <div className="info-card">
